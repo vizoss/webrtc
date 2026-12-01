@@ -109,6 +109,11 @@ int32_t AudioDeviceModuleIOS::Init() {
     ReportError(kInitializationFailed);
     return -1;
   }
+  // Apply any stereo mode requested via SetStereoMode() before `audio_device_`
+  // existed (see SetStereoMode()).
+  if (stereo_mode_enabled_.load()) {
+    audio_device_->SetStereoMode(true);
+  }
   initialized_ = true;
   return 0;
 }
@@ -344,11 +349,21 @@ int32_t AudioDeviceModuleIOS::StereoRecordingIsAvailable(
 int32_t AudioDeviceModuleIOS::SetStereoRecording(bool enable) {
   RTC_DLOG(LS_INFO) << __FUNCTION__ << "(" << enable << ")";
   CHECKinitialized_();
-  if (enable) {
-    RTC_LOG(LS_WARNING) << "recording in stereo is not supported";
-  }
-  ReportError(kStereoRecordingFailed);
-  return -1;
+  // Deliberately a no-op: the only automatic caller of this legacy
+  // per-direction setter is adm_helpers::Init(), which probes playout and
+  // recording availability *independently* and calls
+  // SetStereoPlayout()/SetStereoRecording() with each direction's own
+  // hardware capability -- not the app's intent. Since playout and recording
+  // share one ASBD on this path (see AudioDeviceIOS::SetStereoMode()), and
+  // iPhone microphones aren't stereo-capable, honoring
+  // SetStereoRecording(false) here would silently clobber back to mono a
+  // stereo mode the app had just explicitly requested via SetStereoMode()
+  // (SetStereoPlayout() runs first in that init sequence, so
+  // SetStereoRecording() would always run last and always win). SetStereoMode()
+  // is the sole supported way to change stereo mode on this ADM; this setter
+  // is kept only to satisfy the generic AudioDeviceModule interface that
+  // adm_helpers::Init() unconditionally calls.
+  return 0;
 }
 
 int32_t AudioDeviceModuleIOS::StereoRecording(bool* enabled) const {
@@ -380,22 +395,11 @@ int32_t AudioDeviceModuleIOS::StereoPlayoutIsAvailable(bool* available) const {
 int32_t AudioDeviceModuleIOS::SetStereoPlayout(bool enable) {
   RTC_DLOG(LS_INFO) << __FUNCTION__ << "(" << enable << ")";
   CHECKinitialized_();
-  if (audio_device_->PlayoutIsInitialized()) {
-    RTC_LOG(LS_ERROR)
-        << "unable to set stereo mode while playing side is initialized";
-    ReportError(kStereoPlayoutFailed);
-    return -1;
-  }
-  if (audio_device_->SetStereoPlayout(enable)) {
-    RTC_LOG(LS_WARNING) << "stereo playout is not supported";
-    ReportError(kStereoPlayoutFailed);
-    return -1;
-  }
-  int8_t nChannels(1);
-  if (enable) {
-    nChannels = 2;
-  }
-  audio_device_buffer_.get()->SetPlayoutChannels(nChannels);
+  // Deliberately a no-op: see SetStereoRecording() for why this legacy
+  // per-direction setter must not touch hardware or stereo_mode_enabled_.
+  // SetStereoMode() is the sole supported way to change stereo mode on this
+  // ADM; this setter is kept only to satisfy the generic AudioDeviceModule
+  // interface that adm_helpers::Init() unconditionally calls.
   return 0;
 }
 
@@ -410,6 +414,38 @@ int32_t AudioDeviceModuleIOS::StereoPlayout(bool* enabled) const {
   *enabled = stereo;
   RTC_DLOG(LS_INFO) << "output: " << stereo;
   return 0;
+}
+
+int32_t AudioDeviceModuleIOS::SetStereoMode(bool enable) {
+  RTC_DLOG(LS_INFO) << __FUNCTION__ << "(" << enable << ")";
+  // Deliberately not gated on CHECKinitialized_(): Init() only runs when the
+  // first PeerConnection is created (see
+  // ConnectionContext::AddRefMediaEngine()), which can be long after the
+  // factory (and this ADM) is constructed, so callers need to be able to set
+  // the desired mode before that happens. Unlike the Android ADM, `audio_device_`
+  // itself (not just its init state) doesn't exist yet at that point -- it's
+  // constructed inside Init() -- so there's nothing to forward to yet; just
+  // record the desired mode and let Init() apply it once the device exists
+  // (see below).
+  if (!audio_device_) {
+    stereo_mode_enabled_.store(enable);
+    return 0;
+  }
+  // Both directions are coupled on this path (see AudioDeviceIOS::SetStereoMode()),
+  // so either individual setter would do the same thing; call the combined
+  // entry point directly for clarity.
+  int32_t result = audio_device_->SetStereoMode(enable);
+  if (result != 0) {
+    RTC_LOG(LS_WARNING) << "stereo mode is not supported";
+    ReportError(kStereoPlayoutFailed);
+    return -1;
+  }
+  stereo_mode_enabled_.store(enable);
+  return 0;
+}
+
+bool AudioDeviceModuleIOS::StereoModeEnabled() const {
+  return stereo_mode_enabled_.load();
 }
 
 int32_t AudioDeviceModuleIOS::PlayoutIsAvailable(bool* available) {

@@ -119,6 +119,16 @@ class StateMockAudioDeviceModule : public webrtc::test::MockAudioDeviceModule {
   AudioDeviceModule::PlatformAudioProcessingState state;
 };
 
+// Real (non-gmock) override so tests can flip stereo mode on without adding
+// an EXPECT_CALL to every other test that shares MockAudioDeviceModule (see
+// the comment on StereoModeEnabled() in mock_audio_device.h).
+class StereoModeMockAudioDeviceModule : public webrtc::test::MockAudioDeviceModule {
+ public:
+  bool StereoModeEnabled() const override { return stereo_mode_enabled; }
+
+  bool stereo_mode_enabled = false;
+};
+
 const Codec kPcmuCodec = CreateAudioCodec(0, "PCMU", 8000, 1);
 const Codec kOpusCodec = CreateAudioCodec(111, "opus", 48000, 2);
 const Codec kG722CodecVoE = CreateAudioCodec(9, "G722", 16000, 1);
@@ -488,6 +498,35 @@ TEST(AudioProcessingControllerTest, PlatformResolvesDisabledWhenEnableFails) {
 
   webrtc::AudioProcessing::Config apm_config = ApplyAudioProcessingOptionsForTest(options, adm.get());
   EXPECT_FALSE(apm_config.echo_canceller.enabled);
+}
+
+TEST(AudioProcessingControllerTest, StereoModeDoesNotAffectAudioProcessingOptions) {
+  webrtc::scoped_refptr<StereoModeMockAudioDeviceModule> adm =
+      webrtc::make_ref_counted<StereoModeMockAudioDeviceModule>();
+  adm->stereo_mode_enabled = true;
+  webrtc::AudioOptions options;
+  options.echo_cancellation = true;
+  options.echo_cancellation_mode = webrtc::AudioProcessingMode::kAutomatic;
+  options.noise_suppression = true;
+  options.noise_suppression_mode = webrtc::AudioProcessingMode::kAutomatic;
+  options.auto_gain_control = true;
+  options.auto_gain_control_mode = webrtc::AudioProcessingMode::kAutomatic;
+
+  // Stereo mode must not override any of the caller's requests -- echo
+  // cancellation, noise suppression, and AGC all resolve exactly as they
+  // would with stereo mode off (platform unavailable for all three here, so
+  // automatic mode falls back to software; see
+  // AutomaticFallsBackToSoftwareWhenUnavailable). Forcing AEC off
+  // unconditionally in stereo mode previously caused audible echo in
+  // acoustically-coupled scenarios (e.g. speakerphone with an open mic).
+  EXPECT_CALL(*adm, BuiltInAECIsAvailable()).WillOnce(Return(false));
+  EXPECT_CALL(*adm, BuiltInNSIsAvailable()).WillOnce(Return(false));
+  EXPECT_CALL(*adm, BuiltInAGCIsAvailable()).WillOnce(Return(false));
+
+  webrtc::AudioProcessing::Config apm_config = ApplyAudioProcessingOptionsForTest(options, adm.get());
+  EXPECT_TRUE(apm_config.echo_canceller.enabled);
+  EXPECT_TRUE(apm_config.noise_suppression.enabled);
+  EXPECT_TRUE(apm_config.gain_controller1.enabled);
 }
 
 TEST(AudioProcessingControllerTest, SoftwareDisablesPlatformAndEnablesApm) {

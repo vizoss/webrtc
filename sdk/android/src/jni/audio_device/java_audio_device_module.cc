@@ -58,5 +58,16 @@ static jlong JNI_JavaAudioDeviceModule_CreateAudioDeviceModule(
           .release());
 }
 
+static jboolean JNI_JavaAudioDeviceModule_SetStereoMode(JNIEnv* env,
+                                                        jlong adm,
+                                                        jboolean enable) {
+  return reinterpret_cast<AudioDeviceModule*>(adm)->SetStereoMode(enable) == 0;
+}
+
+static jboolean JNI_JavaAudioDeviceModule_IsStereoModeEnabled(JNIEnv* env,
+                                                              jlong adm) {
+  return reinterpret_cast<AudioDeviceModule*>(adm)->StereoModeEnabled();
+}
+
 }  // namespace jni
 }  // namespace webrtc

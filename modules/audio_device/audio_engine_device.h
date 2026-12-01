@@ -169,6 +169,25 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
     uint32_t default_output_device_update_count = 0;  // Track default switch count
     uint32_t default_input_device_update_count = 0;
 
+    // App-requested stereo mode (see AudioDeviceModule::SetStereoMode()). The
+    // *achieved* channel count (1 or 2) may fall back to mono internally when
+    // the hardware doesn't support stereo (ApplyDeviceEngineState() clamps to
+    // min(desired, inputNode/outputNode's real hardware channel count)); that
+    // fallback is not reflected here, only the app's request, since a change
+    // in the app's request is what should trigger re-evaluating the engine's
+    // I/O format.
+    //
+    // NEEDS REAL-DEVICE VERIFICATION: on iOS, whether the input node's
+    // reported hardware channel count reflects the true microphone array
+    // capability by default, or whether it additionally requires
+    // AVAudioSession.preferredInputNumberOfChannels to be raised first (this
+    // class does not currently touch AVAudioSession configuration, which is
+    // managed by the surrounding RTCAudioSession/app layer) has not been
+    // confirmed on real hardware. If stereo capture never activates on a
+    // device with a stereo-capable mic, that's the first thing to check.
+    size_t desired_input_channels = 1;
+    size_t desired_output_channels = 1;
+
     bool operator==(const EngineState& rhs) const {
       return input_enabled == rhs.input_enabled && input_running == rhs.input_running &&
              output_enabled == rhs.output_enabled && output_running == rhs.output_running &&
@@ -183,7 +202,9 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
              advanced_ducking == rhs.advanced_ducking && ducking_level == rhs.ducking_level &&
              output_device_id == rhs.output_device_id && input_device_id == rhs.input_device_id &&
              default_output_device_update_count == rhs.default_output_device_update_count &&
-             default_input_device_update_count == rhs.default_input_device_update_count;
+             default_input_device_update_count == rhs.default_input_device_update_count &&
+             desired_input_channels == rhs.desired_input_channels &&
+             desired_output_channels == rhs.desired_output_channels;
     }
 
     bool operator!=(const EngineState& rhs) const { return !(*this == rhs); }
@@ -336,6 +357,13 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
   int32_t SetStereoRecording(bool enable) override;
   int32_t StereoRecording(bool* enabled) const override;
 
+  // Single global toggle: sets the same underlying state as
+  // SetStereoPlayout()/SetStereoRecording() but in one combined engine-state
+  // change (avoiding two separate engine recreates), and tracks the combined
+  // app-requested state (see AudioDeviceModule::SetStereoMode()).
+  int32_t SetStereoMode(bool enable) override;
+  bool StereoModeEnabled() const override;
+
   int32_t RegisterAudioCallback(AudioTransport* audioCallback) override;
 
   // Built-in AEC/AGC/NS via VPIO. Available on device, not on simulator.
@@ -361,6 +389,19 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
   bool IsInterrupted();
 
   bool IsEngineRunning();
+
+  // Checks whether the desired engine state (input/output enabled+running)
+  // matches the actual AVAudioEngine.isRunning, and if not, forces a full
+  // stop+restart cycle via ReconfigureEngine(). ModifyEngineState() alone
+  // cannot detect or fix this kind of divergence: it only reconciles when
+  // the *desired* state changes (see EngineStateUpdate::HasNoChanges()), so
+  // if AVAudioEngine silently stops without going through
+  // OnInterruptionBegin/End or AVAudioEngineConfigurationChangeNotification,
+  // nothing else notices -- IsEngineRunning() can stay false indefinitely
+  // even though every other state field still says it should be running.
+  // Safe to call speculatively: a no-op when the engine already matches the
+  // desired state, or when nothing is supposed to be running at all.
+  int32_t RecoverEngineIfNeeded();
 
   int32_t SetEngineState(EngineState enable);
   int32_t GetEngineState(EngineState* enabled);
@@ -449,6 +490,11 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
 
     bool DidUpdateMuteMode() const { return prev.mute_mode != next.mute_mode; }
 
+    bool DidUpdateChannels() const {
+      return prev.desired_input_channels != next.desired_input_channels ||
+             prev.desired_output_channels != next.desired_output_channels;
+    }
+
     bool IsEngineRestartRequired() const { return DidUpdateAudioGraph(); }
 
     bool IsEngineRecreateRequired() const {
@@ -468,7 +514,11 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
       // a clean audio hardware state.
       bool voice_processing = DidUpdateVoiceProcessingEnabled();
 
-      return device || default_device || special_case || voice_processing;
+      // Changing the desired channel count requires rebuilding the node
+      // formats/converters, same as a voice-processing toggle.
+      bool channels = DidUpdateChannels();
+
+      return device || default_device || special_case || voice_processing || channels;
     }
 
     bool DidEnableManualRenderingMode() const {
@@ -482,6 +532,17 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
 
   EngineState engine_state_ RTC_GUARDED_BY(thread_);
 
+  // Last time RecoverEngineIfNeeded() actually triggered a ReconfigureEngine()
+  // cycle (0 if never). Debounces bursts of near-simultaneous callers (e.g.
+  // several participants reaching "connected" within the same window) from
+  // each queuing their own stop+restart cycle -- ReconfigureEngine() posts
+  // an async task rather than completing synchronously, so without this,
+  // multiple callers can all observe the engine as still not running and
+  // each schedule their own cycle, stacking them back to back. That can
+  // leave the engine perpetually restarting without ever finishing, the
+  // same failure mode already seen with repeated enableStereoMode calls.
+  int64_t last_engine_recovery_attempt_ms_ RTC_GUARDED_BY(thread_) = 0;
+
   int32_t ModifyEngineState(std::function<EngineState(EngineState)> state_transform);
 
   int32_t ApplyDeviceEngineState(EngineStateUpdate state);
@@ -492,7 +553,7 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
   void EnsureFineAudioBuffer();
 
   // AudioEngine observer methods. May be called from any thread.
-  void ReconfigureEngine();
+  void ReconfigureEngine(bool only_if_stopped = false);
 
   // Device engine I/O node accessors. Must be called on `thread_`. The ones
   // taking the in-flight transition assert that the matching side is, or is
@@ -557,6 +618,13 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
   // Set to true after successful call to Init(), false otherwise.
   bool initialized_ RTC_GUARDED_BY(thread_);
 
+  // Set from SetStereoMode(), which runs on `thread_` like all other control
+  // calls. Read from StereoModeEnabled(), which per the AudioDeviceModule
+  // interface contract must be safe to call from any thread (e.g. the
+  // signaling thread, while building SDP offers/answers), hence the atomic
+  // instead of relying on `thread_`.
+  std::atomic<bool> stereo_mode_enabled_{false};
+
   AudioDeviceObserver* observer_ RTC_GUARDED_BY(thread_) = nullptr;
 
 #if defined(WEBRTC_IOS)
@@ -594,6 +662,14 @@ class AudioEngineDevice : public AudioDeviceModule, public AudioSessionObserver 
   // Float32 -> Int16 converter.
   AudioConverterRef converter_ref_ = nullptr;
   AVAudioPCMBuffer* converter_buffer_;
+
+  // Scratch buffer used to duplicate a single real hardware capture channel
+  // into the app-requested channel count (see the "Enable input" step of
+  // ApplyDeviceEngineState()) when the microphone can't actually capture
+  // stereo. Sized for the worst case (2 channels); only ever used to go from
+  // 1 real channel to 2, since that's the only combination SetStereoMode()
+  // requests.
+  std::unique_ptr<int16_t[]> capture_duplicate_buffer_;
 
   void* configuration_observer_ RTC_GUARDED_BY(thread_) = nullptr;
 };
