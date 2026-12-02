@@ -25,6 +25,7 @@
 #include <ios>
 #include <sstream>
 #include <optional>
+#include <span>
 
 #include "api/array_view.h"
 #include "api/audio/audio_processing_options_resolver.h"
@@ -2959,6 +2960,9 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
     AVAudioSinkNodeReceiverBlock sink_block =
         ^OSStatus(const AudioTimeStamp* timestamp, AVAudioFrameCount frameCount,
                   const AudioBufferList* inputData) {
+          if (frameCount > kMaximumFramesPerBuffer) {
+            return kAudioUnitErr_TooManyFramesToProcess;
+          }
           AudioBufferList* converter_buffer_abl =
               const_cast<AudioBufferList*>(converter_buffer_.audioBufferList);
           RTC_DCHECK(converter_buffer_abl->mNumberBuffers == 1);
@@ -2968,9 +2972,12 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
 
           OSStatus err = AudioConverterConvertComplexBuffer(converter_ref_, frameCount, inputData,
                                                             converter_buffer_abl);
-          RTC_DCHECK(err == noErr);
-
-          const int16_t* rtc_buffer = (int16_t*)converter_buffer_abl->mBuffers[0].mData;  // Float32
+          if (err != noErr) {
+            return err;
+          }
+          const std::span<const int16_t> captured(
+              static_cast<const int16_t*>(converter_buffer_abl->mBuffers[0].mData),
+              frameCount * achieved_input_channels_for_block);
           const int64_t capture_time_ns = timestamp->mHostTime * machTickUnitsToNanoseconds_;
 
           if (achieved_input_channels_for_block == input_channels_for_block) {
@@ -2978,8 +2985,7 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
             // is frameCount * channels, not just frameCount (which would
             // only be correct for mono).
             fine_audio_buffer_->DeliverRecordedData(
-                webrtc::ArrayView<const int16_t>(rtc_buffer, frameCount * input_channels_for_block),
-                kFixedRecordDelayEstimate, capture_time_ns);
+                captured, kFixedRecordDelayEstimate, capture_time_ns);
             return noErr;
           }
 
@@ -2991,14 +2997,13 @@ int32_t AudioEngineDevice::ApplyDeviceEngineState(EngineStateUpdate state) {
           // back to mono.
           RTC_DCHECK_EQ(achieved_input_channels_for_block, 1u);
           RTC_DCHECK_EQ(input_channels_for_block, 2u);
-          int16_t* duplicated = capture_duplicate_buffer_.get();
+          const std::span<int16_t> duplicated(capture_duplicate_buffer_.get(), frameCount * 2u);
           for (AVAudioFrameCount i = 0; i < frameCount; ++i) {
-            duplicated[i * 2] = rtc_buffer[i];
-            duplicated[i * 2 + 1] = rtc_buffer[i];
+            duplicated[i * 2] = captured[i];
+            duplicated[i * 2 + 1] = captured[i];
           }
           fine_audio_buffer_->DeliverRecordedData(
-              webrtc::ArrayView<const int16_t>(duplicated, frameCount * input_channels_for_block),
-              kFixedRecordDelayEstimate, capture_time_ns);
+              duplicated, kFixedRecordDelayEstimate, capture_time_ns);
 
           return noErr;
         };
